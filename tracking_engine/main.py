@@ -49,6 +49,13 @@ class QueryRequest(BaseModel):
     conversation_id: Optional[str] = Field(None, description="Conversation ID for multi-turn")
     use_cache: bool = Field(True, description="Enable caching")
     include_history: bool = Field(True, description="Include conversation history")
+    inference_mode: Optional[str] = Field(None, description="Override inference mode: cloud or local")
+    
+    top_k: Optional[int] = Field(None, ge=1, le=200, description="Override retrieval depth")
+    rerank_top_n: Optional[int] = Field(None, ge=1, le=100, description="Override reranked context size")
+    temperature: Optional[float] = Field(None, ge=0.0, le=2.0, description="Override generation temperature")
+    top_p: Optional[float] = Field(None, ge=0.0, le=1.0, description="Override nucleus sampling top_p")
+    max_new_tokens: Optional[int] = Field(None, ge=16, le=2048, description="Override max tokens generated")
 
 
 class QueryResponse(BaseModel):
@@ -86,20 +93,20 @@ async def root():
 async def health_check():
     """Comprehensive health check"""
     try:
-        # Check Qdrant
         collection_info = embeddings_store.get_collection_info()
-        
+
         return {
             "status": "healthy",
-            "qdrant": {
-                "connected": True,
-                "collection": settings.QDRANT_COLLECTION,
-                "points": collection_info.get("points_count", 0)
+            "vector_store": {
+                "collection": collection_info.get("name"),
+                "documents": collection_info.get("documents", 0),
+                "persist_directory": collection_info.get("persist_directory"),
             },
             "models": {
-                "embedding": settings.EMBED_MODEL,
+                "embedding": settings.GOOGLE_EMBED_MODEL,
                 "reranker": settings.RERANKER_MODEL,
-                "llm": settings.LLAMA_MODEL
+                "inference_mode": settings.INFERENCE_MODE,
+                "vector_store": "qdrant" if settings.INFERENCE_MODE == "cloud" else "chroma",
             }
         }
     except Exception as e:
@@ -186,7 +193,14 @@ async def query_endpoint(request: QueryRequest):
         result = query_engine.retrieve_and_answer(
             query=request.query,
             conversation_id=conversation_id if request.include_history else None,
-            include_history=request.include_history
+            include_history=request.include_history,
+            inference_mode=request.inference_mode,
+            
+            top_k=request.top_k,
+            rerank_top_n=request.rerank_top_n,
+            temperature=request.temperature,
+            top_p=request.top_p,
+            max_new_tokens=request.max_new_tokens
         )
         
         # Cache result
@@ -269,13 +283,9 @@ async def clear_collection():
     """Delete all data and recreate collection"""
     try:
         from template.embeddings_store import embeddings_store
-        
-        # Delete collection
-        embeddings_store.qdrant.delete_collection(settings.QDRANT_COLLECTION)
-        
-        # Recreate
-        embeddings_store._ensure_collection()
-        
+
+        embeddings_store.reset()
+
         return {
             "status": "success",
             "message": "Collection cleared and recreated"
@@ -314,7 +324,7 @@ async def general_exception_handler(request, exc):
 async def startup_event():
     logger.info("Starting AMC Factsheet RAG API")
     logger.info(f" Environment: {'DEBUG' if settings.DEBUG else 'PRODUCTION'}")
-    logger.info(f" Collection: {settings.QDRANT_COLLECTION}")
+    logger.info(f" Collection: {settings.CHROMA_COLLECTION}")
 
 
 @app.on_event("shutdown")

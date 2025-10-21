@@ -289,14 +289,12 @@ def get_collection_stats() -> Dict[str, Any]:
     
     return {
         "collection_name": info.get('name'),
-        "total_vectors": info.get('vectors_count', 0),
-        "total_points": info.get('points_count', 0),
-        "status": info.get('status'),
+        "documents": info.get('documents', 0),
+        "persist_directory": info.get('persist_directory'),
         "parser_mode": "LlamaParse" if settings.USE_LLAMAPARSE else "Local",
         "config": {
             "chunk_size": settings.CHUNK_SIZE,
             "chunk_overlap": settings.CHUNK_OVERLAP,
-            "embed_model": settings.EMBED_MODEL,
-            "embed_dim": settings.EMBED_DIM,
+            "embed_model": settings.GOOGLE_EMBED_MODEL,
         }
     }
