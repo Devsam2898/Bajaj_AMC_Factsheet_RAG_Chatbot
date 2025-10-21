@@ -1,0 +1,8 @@
+.env.example
+.env*
+venv
+__pycache__/
+qdrant_local
+chroma_db/
+*.pyc
+template/.env

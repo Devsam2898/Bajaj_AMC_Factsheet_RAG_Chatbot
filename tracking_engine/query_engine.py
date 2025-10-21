@@ -1,14 +1,23 @@
 """
-Optimized RAG pipeline with 4-bit quantization and proper answer extraction.
+RAG pipeline with Gemini for both local and cloud modes.
+- Local mode: Gemini LLM + Gemini embeddings + Chroma (default)
+- Cloud mode: Gemini LLM + Gemini embeddings + Qdrant
 """
 
 import torch
 from transformers import (
     AutoTokenizer,
     AutoModelForSequenceClassification,
-    AutoModelForCausalLM,
-    BitsAndBytesConfig
 )
+
+try:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    from langchain.schema import SystemMessage, HumanMessage
+except ImportError:
+    ChatGoogleGenerativeAI = None
+    SystemMessage = None
+    HumanMessage = None
+
 from template.embeddings_store import embeddings_store
 from operations.conversation_memory import conversation_manager
 from template.config import settings
@@ -21,20 +30,21 @@ logger = logging.getLogger(__name__)
 class QueryEngine:
     """
     RAG pipeline: Retrieve → Rerank → Generate
+    Uses Gemini for LLM in both local and cloud modes
     """
-    
+
     def __init__(self):
         self.reranker_tokenizer = None
         self.reranker_model = None
-        self.llm_tokenizer = None
-        self.llm_model = None
-        
+        self.google_llm = None
+        self.inference_mode = settings.INFERENCE_MODE.lower()
+
         self._init_models()
-    
+
     def _init_models(self):
-        """Initialize models with 4-bit quantization"""
-        
-        # --- Reranker (smaller, no quantization needed) ---
+        """Initialize reranker and Gemini LLM"""
+
+        # --- Reranker (always needed) ---
         logger.info(f"Loading reranker: {settings.RERANKER_MODEL}")
         self.reranker_tokenizer = AutoTokenizer.from_pretrained(
             settings.RERANKER_MODEL
@@ -44,90 +54,26 @@ class QueryEngine:
         )
         self.reranker_model.eval()
         logger.info("Reranker loaded")
-        
-        # --- LLM with 4-bit quantization ---
-        logger.info(f"Loading LLM: {settings.LLAMA_MODEL}")
-        
-        if settings.USE_4BIT_QUANT:
-            bnb_config = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type=settings.BNB_4BIT_QUANT_TYPE,
-                bnb_4bit_compute_dtype=torch.float16,
-                bnb_4bit_use_double_quant=True
-            )
-            logger.info("Using 4-bit quantization (saves ~75% VRAM)")
-        else:
-            bnb_config = None
-        
-        self.llm_tokenizer = AutoTokenizer.from_pretrained(settings.LLAMA_MODEL)
-        self.llm_model = AutoModelForCausalLM.from_pretrained(
-            settings.LLAMA_MODEL,
-            quantization_config=bnb_config,
-            device_map="auto",
-            torch_dtype=torch.float16 if not settings.USE_4BIT_QUANT else None
-        )
-        self.llm_model.eval()
-        
-        logger.info(f"LLM loaded on {self.llm_model.device}")
-    
-    # def retrieve_and_answer(
-    #     self, 
-    #     query: str,
-    #     conversation_id: Optional[str] = None,
-    #     include_history: bool = True
-    # ) -> Dict:
-    #     """
-    #     Main RAG pipeline.
-    #     """
-        
-    #     # --- Step 1: Get conversation context ---
-    #     conversation = None
-    #     context_history = ""
-        
-    #     if conversation_id and include_history:
-    #         conversation = conversation_manager.get_conversation(conversation_id)
-    #         context_history = conversation.get_context_string(max_turns=3)
-        
-    #     # --- Step 2: Retrieve candidates ---
-    #     logger.info(f"🔍 Retrieving top {settings.TOP_K} candidates...")
-    #     hits = embeddings_store.search(query, top_k=settings.TOP_K)
-        
-    #     if not hits:
-    #         return {
-    #             "answer": "I couldn't find relevant information in the factsheets. Could you rephrase your question?",
-    #             "citations": [],
-    #             "cached": False
-    #         }
-        
-    #     # --- Step 3: Rerank ---
-    #     logger.info(f"🎯 Reranking to top {settings.RERANK_TOP_N}...")
-    #     reranked = self._rerank_documents(query, hits)
-        
-    #     # --- Step 4: Build context ---
-    #     context = self._build_context(reranked)
-        
-    #     # --- Step 5: Generate answer ---
-    #     logger.info("🤖 Generating response...")
-    #     answer = self._generate_answer(query, context, context_history)
-        
-    #     # --- Step 6: Save to conversation ---
-    #     if conversation:
-    #         retrieved_texts = [r["text"][:100] for r in reranked]
-    #         conversation.add_turn(query, answer, retrieved_texts)
-        
-    #     return {
-    #         "answer": answer,
-    #         "citations": [r["metadata"] for r in reranked],
-    #         "num_sources": len(reranked),
-    #         "cached": False
-    #     }
+
+        # Initialize Gemini (used in both modes)
+        self._ensure_google_llm()
+        vector_store = 'Chroma' if self.inference_mode == 'local' else 'Qdrant'
+        logger.info(f"Inference mode: {self.inference_mode} (Gemini + {vector_store})")
+
     def retrieve_and_answer(
-        self, 
+        self,
         query: str,
         conversation_id: Optional[str] = None,
-        include_history: bool = True
-        ) -> Dict:
-        """Simple, working RAG pipeline"""
+        include_history: bool = True,
+        inference_mode: Optional[str] = None,
+        cloud_provider: Optional[str] = None,  # Deprecated, kept for API compatibility
+        top_k: Optional[int] = None,
+        rerank_top_n: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        max_new_tokens: Optional[int] = None
+    ) -> Dict:
+        """Main RAG pipeline"""
 
         # Step 1: Conversation context
         conversation = None
@@ -136,9 +82,10 @@ class QueryEngine:
             conversation = conversation_manager.get_conversation(conversation_id)
             context_history = conversation.get_context_string(max_turns=3)
 
-        # Step 2: Simple search (WORKS!)
-        logger.info(f"🔍 Searching for: {query}")
-        hits = embeddings_store.search(query, top_k=settings.TOP_K)
+        # Step 2: Vector search
+        retrieval_k = top_k or settings.TOP_K
+        logger.info(f"🔍 Searching top {retrieval_k} for: {query}")
+        hits = embeddings_store.search(query, top_k=retrieval_k)
 
         if not hits:
             return {
@@ -149,13 +96,21 @@ class QueryEngine:
             }
 
         # Step 3: Rerank
-        reranked = self._rerank_documents(query, hits)
+        rerank_limit = rerank_top_n or settings.RERANK_TOP_N
+        reranked = self._rerank_documents(query, hits, rerank_limit)
 
         # Step 4: Build context
         context = self._build_context(reranked)
 
-        # Step 5: Generate answer
-        answer = self._generate_answer(query, context, context_history)
+        # Step 5: Generate answer with Gemini
+        answer = self._generate_answer(
+            query,
+            context,
+            context_history,
+            temperature=temperature,
+            top_p=top_p,
+            max_new_tokens=max_new_tokens
+        )
 
         # Step 6: Save conversation
         if conversation:
@@ -169,21 +124,23 @@ class QueryEngine:
             "cached": False
         }
 
-    
     def _rerank_documents(
-        self, 
-        query: str, 
-        hits: List[Dict]
+        self,
+        query: str,
+        hits: List[Dict],
+        rerank_top_n: Optional[int] = None
     ) -> List[Dict]:
         """Rerank using cross-encoder"""
-        
-        if len(hits) <= settings.RERANK_TOP_N:
+
+        limit = rerank_top_n or settings.RERANK_TOP_N
+
+        if len(hits) <= limit:
             return hits
-        
+
         try:
             # Create query-document pairs
             pairs = [[query, hit["text"]] for hit in hits]
-            
+
             # Batch encode
             inputs = self.reranker_tokenizer(
                 pairs,
@@ -192,129 +149,119 @@ class QueryEngine:
                 max_length=512,
                 return_tensors="pt"
             )
-            
+
             with torch.no_grad():
                 scores = self.reranker_model(**inputs).logits.squeeze(-1)
-            
+
             # Sort by reranker scores
             scores_list = scores.cpu().numpy().tolist()
             ranked = sorted(
                 zip(hits, scores_list),
                 key=lambda x: x[1],
                 reverse=True
-            )[:settings.RERANK_TOP_N]
-            
+            )[:limit]
+
             return [r[0] for r in ranked]
-        
+
         except Exception as e:
             logger.error(f"Reranking failed: {e}")
-            return hits[:settings.RERANK_TOP_N]
-    
+            return hits[:limit]
+
     @staticmethod
     def _build_context(documents: List[Dict]) -> str:
         """Build context string from documents"""
         context_parts = []
-        
+
         for idx, doc in enumerate(documents, 1):
             text = doc["text"]
             meta = doc["metadata"]
-            
+
             source_info = f"[Source {idx}: Page {meta.get('page_number', 'N/A')}]"
             context_parts.append(f"{source_info}\n{text}")
-        
+
         return "\n\n---\n\n".join(context_parts)
-    
+
     def _generate_answer(
-        self, 
-        query: str, 
+        self,
+        query: str,
         context: str,
-        conversation_history: str = ""
+        conversation_history: str = "",
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        max_new_tokens: Optional[int] = None
     ) -> str:
-        """Generate answer using LLM"""
-        
-        # Build prompt with Llama 3.1 format
+        """Generate answer using Gemini"""
+
+        # Build prompt
         system_prompt = (
             "You are a helpful financial assistant analyzing AMC mutual fund factsheets. "
             "Answer questions accurately based on the provided context. "
             "If the answer isn't in the context, say so clearly. "
             "Be concise and specific. Cite page numbers when relevant."
         )
-        
+
         user_content = f"""Context from factsheets:
-    {context}
+{context}
 
-    Question: {query}
+Question: {query}
 
-    Provide a clear, accurate answer based solely on the context above."""
-        
+Provide a clear, accurate answer based solely on the context above."""
+
         if conversation_history:
             user_content = f"Previous conversation:\n{conversation_history}\n\n{user_content}"
-        
-        # Format for Llama 3.1 Instruct
+
+        generation_temperature = temperature if temperature is not None else settings.TEMPERATURE
+        generation_top_p = top_p if top_p is not None else settings.TOP_P
+        generation_max_new_tokens = max_new_tokens if max_new_tokens is not None else settings.MAX_NEW_TOKENS
+
+        # Use Gemini for generation
+        self._ensure_google_llm()
+
+        if not self.google_llm:
+            raise RuntimeError("Google Generative AI client is not initialized")
+
         messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content}
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=user_content)
         ]
-        
-        # Apply chat template
-        prompt = self.llm_tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True
-        )
-        
-        # Generate
-        inputs = self.llm_tokenizer(
-            prompt,
-            return_tensors="pt",
-            truncation=True,
-            max_length=4096
-        ).to(self.llm_model.device)
-        
-        with torch.no_grad():
-            outputs = self.llm_model.generate(
-                **inputs,
-                max_new_tokens=settings.MAX_NEW_TOKENS,
-                temperature=settings.TEMPERATURE,
-                top_p=settings.TOP_P,
-                do_sample=True,
-                pad_token_id=self.llm_tokenizer.eos_token_id
-            )
-        
-        # Decode ONLY the generated tokens (not the prompt)
-        # This is the key fix!
-        generated_ids = outputs[0][inputs['input_ids'].shape[1]:]  # Skip prompt tokens
-        
-        answer = self.llm_tokenizer.decode(
-            generated_ids,
-            skip_special_tokens=True
-        )
-        
-        # Clean up any remaining artifacts
-        answer = answer.strip()
-        for token in ["<|eot_id|>", "<|end_of_text|>", "</s>"]:
-            answer = answer.replace(token, "")
-        
-        return answer.strip()
-    
-    @staticmethod
-    def _extract_answer(full_response: str, prompt: str) -> str:
-        """Extract only the generated answer, removing the prompt"""
-        
-        # Remove the input prompt
-        if prompt in full_response:
-            answer = full_response.split(prompt)[-1]
+
+        # Use configured parameters from initialization
+        response = self.google_llm.invoke(messages)
+
+        content = getattr(response, "content", response)
+        if isinstance(content, list):
+            assembled = []
+            for part in content:
+                if isinstance(part, dict) and "text" in part:
+                    assembled.append(part["text"])
+                elif hasattr(part, "text"):
+                    assembled.append(part.text)
+                else:
+                    assembled.append(str(part))
+            answer = "\n".join(assembled)
         else:
-            answer = full_response
-        
-        # Clean up common artifacts
-        answer = answer.strip()
-        
-        # Remove any trailing special tokens
-        for token in ["<|eot_id|>", "<|end_of_text|>", "</s>"]:
-            answer = answer.replace(token, "")
-        
+            answer = str(content)
+
         return answer.strip()
+
+    def _ensure_google_llm(self):
+        """Initialize Google Generative AI client (lazy loading)"""
+        if self.google_llm is not None:
+            return
+
+        if ChatGoogleGenerativeAI is None or SystemMessage is None or HumanMessage is None:
+            raise ImportError(
+                "langchain-google-genai must be installed. Run: pip install langchain-google-genai"
+            )
+
+        if not settings.GOOGLE_API_KEY:
+            raise RuntimeError("GOOGLE_API_KEY environment variable is required")
+
+        logger.info(f"Initializing Google Generative AI model: {settings.GOOGLE_GENAI_MODEL}")
+        self.google_llm = ChatGoogleGenerativeAI(
+            model=settings.GOOGLE_GENAI_MODEL,
+            convert_system_message_to_human=True
+        )
 
 
 # Singleton instance

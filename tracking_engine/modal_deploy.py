@@ -87,7 +87,11 @@ image = (
         "python-multipart==0.0.6",
         "pydantic==2.9.2",  # Updated for LlamaParse compatibility
         "pydantic-settings==2.6.1",  # Updated to match
-        "qdrant-client==1.7.3",
+        "chromadb==0.5.3",
+        "langchain==0.2.12",
+        "langchain-community==0.2.12",
+        "langchain-google-genai==0.1.1",
+        "google-generativeai==0.7.2",
         "redis==5.0.1",
         "hiredis==2.3.2",
         "python-dotenv==1.0.0",
@@ -121,9 +125,9 @@ image_with_tracking = image_with_operations.add_local_dir(
     remote_path="/root/bajaj/tracking_engine"
 )
 
-# ============ Volume for Qdrant (persistent storage) ============
-qdrant_volume = modal.Volume.from_name(
-    "qdrant-data",
+# ============ Volume for Chroma (persistent storage) ============
+chroma_volume = modal.Volume.from_name(
+    "chroma-data",
     create_if_missing=True
 )
 
@@ -141,7 +145,7 @@ SECRETS = [
     image=image_with_tracking,
     gpu=GPU_CONFIG,
     secrets=SECRETS,
-    volumes={"/data/qdrant": qdrant_volume},
+    volumes={"/data/chroma": chroma_volume},
     timeout=600,
     scaledown_window=300,
     memory=16384,
@@ -162,7 +166,7 @@ def fastapi_app():
     sys.path.insert(0, "/root/bajaj/tracking_engine")
     
     # Set environment variables
-    os.environ["QDRANT_LOCAL_PATH"] = "/data/qdrant"
+    os.environ["CHROMA_PERSIST_DIR"] = "/data/chroma"
     os.environ["USE_4BIT_QUANT"] = "true"
     os.environ["USE_LLAMAPARSE"] = "true"  # NEW: Enable LlamaParse
     
@@ -274,7 +278,7 @@ def test_llamaparse(pdf_url: str = None):
     image=image_with_tracking,
     gpu=GPU_CONFIG,
     secrets=SECRETS,
-    volumes={"/data/qdrant": qdrant_volume},
+    volumes={"/data/chroma": chroma_volume},
     timeout=3600,
 )
 def batch_ingest_pdfs(pdf_urls: list[str]):
@@ -290,7 +294,7 @@ def batch_ingest_pdfs(pdf_urls: list[str]):
     sys.path.insert(0, "/root/bajaj/operations")
     sys.path.insert(0, "/root/bajaj/tracking_engine")
     
-    os.environ["QDRANT_LOCAL_PATH"] = "/data/qdrant"
+    os.environ["CHROMA_PERSIST_DIR"] = "/data/chroma"
     os.environ["USE_LLAMAPARSE"] = "true"
     
     from tracking_engine.ingest import ingest_pdf
